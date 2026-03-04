@@ -540,6 +540,85 @@ async function promptLegacyExecApproval(_params: ExecCommandApprovalParams): Pro
 }
 
 // ===========================================================================
+// HTML-to-Markdown conversion
+// ===========================================================================
+
+/**
+ * Convert HTML-like tags commonly found in server output to Markdown equivalents.
+ * VS Code's chat view does not render raw HTML, so tags like <details>, <summary>,
+ * <b>, <pre>, etc. would appear as literal text. This function converts them into
+ * their Markdown counterparts.
+ */
+function htmlToMarkdown(text: string): string {
+  let result = text;
+
+  // <details><summary>Title</summary>Content</details>
+  // → bold title header + content block
+  result = result.replace(
+    /<details>\s*<summary>(.*?)<\/summary>([\s\S]*?)<\/details>/gi,
+    (_match, summary, content) => {
+      const trimmedContent = (content as string).trim();
+      return `\n**${(summary as string).trim()}**\n${trimmedContent}\n`;
+    },
+  );
+
+  // Standalone <summary>...</summary> (not inside <details>)
+  result = result.replace(/<summary>(.*?)<\/summary>/gi, '**$1**');
+
+  // Unmatched <details> / </details>
+  result = result.replace(/<\/?details>/gi, '');
+
+  // <b> / <strong>
+  result = result.replace(/<(?:b|strong)>(.*?)<\/(?:b|strong)>/gi, '**$1**');
+
+  // <i> / <em>
+  result = result.replace(/<(?:i|em)>(.*?)<\/(?:i|em)>/gi, '*$1*');
+
+  // <code>
+  result = result.replace(/<code>(.*?)<\/code>/gi, '`$1`');
+
+  // <pre>..content..</pre>
+  result = result.replace(/<pre>([\s\S]*?)<\/pre>/gi, '\n```\n$1\n```\n');
+
+  // <br> / <br/>
+  result = result.replace(/<br\s*\/?>/gi, '\n');
+
+  // <p>..content..</p>
+  result = result.replace(/<p>([\s\S]*?)<\/p>/gi, '\n$1\n');
+
+  // <a href="url">text</a>
+  result = result.replace(/<a\s+href="([^"]*)"[^>]*>(.*?)<\/a>/gi, '[$2]($1)');
+
+  // <ul>/<ol> wrappers
+  result = result.replace(/<\/?[ou]l>/gi, '');
+
+  // <li>
+  result = result.replace(/<li>(.*?)<\/li>/gi, '- $1');
+
+  // <h1>–<h6>
+  result = result.replace(/<h1>(.*?)<\/h1>/gi, '# $1');
+  result = result.replace(/<h2>(.*?)<\/h2>/gi, '## $1');
+  result = result.replace(/<h3>(.*?)<\/h3>/gi, '### $1');
+  result = result.replace(/<h4>(.*?)<\/h4>/gi, '#### $1');
+  result = result.replace(/<h5>(.*?)<\/h5>/gi, '##### $1');
+  result = result.replace(/<h6>(.*?)<\/h6>/gi, '###### $1');
+
+  // <hr> / <hr/>
+  result = result.replace(/<hr\s*\/?>/gi, '\n---\n');
+
+  // <blockquote>
+  result = result.replace(/<blockquote>([\s\S]*?)<\/blockquote>/gi, (_m, c) => {
+    return (c as string)
+      .trim()
+      .split('\n')
+      .map((line: string) => `> ${line}`)
+      .join('\n');
+  });
+
+  return result;
+}
+
+// ===========================================================================
 // Notification rendering
 // ===========================================================================
 function renderPlanSteps(steps: TurnPlanStep[], explanation: string | null): string {
@@ -561,7 +640,7 @@ function renderThreadItem(item: ThreadItem, stream: vscode.ChatResponseStream) {
       const status = item.status === "completed" ? "✅" : item.status === "failed" ? "❌" : "⏳";
       stream.markdown(`\n\n---\n**${status} Command:**\n\`\`\`shell\n${item.command}\n\`\`\`\n`);
       if (item.aggregatedOutput) {
-        stream.markdown(`\n<details><summary>Output</summary>\n\n\`\`\`\n${item.aggregatedOutput}\n\`\`\`\n</details>\n`);
+        stream.markdown(`\n**Output**\n\`\`\`\n${item.aggregatedOutput}\n\`\`\`\n`);
       }
       if (item.exitCode !== null && item.exitCode !== undefined) {
         stream.markdown(`\nExit code: \`${item.exitCode}\``);
@@ -646,7 +725,8 @@ function handleNotification(
     // -- Agent message text streaming --
     case "item/agentMessage/delta": {
       if (params.turnId === turnId) {
-        response.markdown((params.delta as string) ?? "");
+        const raw = (params.delta as string) ?? "";
+        response.markdown(htmlToMarkdown(raw));
       }
       return;
     }
@@ -654,7 +734,8 @@ function handleNotification(
     // -- Plan delta streaming --
     case "item/plan/delta": {
       if (params.turnId === turnId) {
-        response.markdown((params.delta as string) ?? "");
+        const raw = (params.delta as string) ?? "";
+        response.markdown(htmlToMarkdown(raw));
       }
       return;
     }
@@ -699,7 +780,7 @@ function handleNotification(
         // Stream output inline – keep it compact.
         const delta = (params.delta as string) ?? "";
         if (delta) {
-          response.markdown(delta);
+          response.markdown(htmlToMarkdown(delta));
         }
       }
       return;
@@ -710,7 +791,7 @@ function handleNotification(
       if (params.turnId === turnId) {
         const delta = (params.delta as string) ?? "";
         if (delta) {
-          response.markdown(delta);
+          response.markdown(htmlToMarkdown(delta));
         }
       }
       return;
@@ -721,7 +802,7 @@ function handleNotification(
       if (params.turnId === turnId) {
         const delta = (params.delta as string) ?? "";
         if (delta) {
-          response.markdown(delta);
+          response.markdown(htmlToMarkdown(delta));
         }
       }
       return;
@@ -738,7 +819,7 @@ function handleNotification(
       const err = params.error as { message?: string } | undefined;
       const willRetry = params.willRetry as boolean | undefined;
       const msg = err?.message ?? "Unknown error";
-      response.markdown(`\n\n⚠️ **Error:** ${msg}${willRetry ? " *(retrying…)*" : ""}\n`);
+      response.markdown(`\n\n⚠️ **Error:** ${htmlToMarkdown(msg)}${willRetry ? " *(retrying…)*" : ""}\n`);
       return;
     }
 
