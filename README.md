@@ -1,4 +1,4 @@
-# Harness Extension
+# Codex App Server VSCode Chat extension (chat participant)
 
 A VS Code chat participant that connects to a local [Codex app-server](https://developers.openai.com/codex/app-server) via WebSocket JSON-RPC, enabling AI-powered coding assistance directly in the VS Code Chat panel.
 
@@ -22,6 +22,19 @@ A VS Code chat participant that connects to a local [Codex app-server](https://d
 2. Open VS Code and open the Chat panel (`Ctrl+Alt+I` / `Cmd+Alt+I`)
 3. Type `@Harness hello` to start a conversation
 @
+## Build
+
+1. Install dependencies: `npm install`
+2. Compile: `npm run compile` (or `npm run watch`)
+3. Package a VSIX (optional): `npx @vscode/vsce package`
+
+## Install
+
+Install the packaged VSIX in one of these ways:
+
+- CLI: `code --install-extension harness-extension-0.0.1.vsix`
+- VS Code UI: Extensions view → `...` → Install from VSIX...
+
 ## Commands
 
 | Command | Description |

@@ -22,6 +22,19 @@ VS Code 채팅 패널에서 로컬 Codex app-server와 WebSocket JSON-RPC로 연
 2. VS Code에서 Chat 패널을 엽니다(`Ctrl+Alt+I` / `Cmd+Alt+I`).
 3. `@Harness hello`로 대화를 시작합니다.
 
+## 빌드
+
+1. 의존성 설치: `npm install`
+2. 컴파일: `npm run compile` (또는 `npm run watch`)
+3. VSIX 패키징(선택): `npx @vscode/vsce package`
+
+## 설치
+
+패키징된 VSIX를 다음 중 한 가지로 설치합니다.
+
+- CLI: `code --install-extension harness-extension-0.0.1.vsix`
+- VS Code UI: 확장 탭 → `...` → VSIX에서 설치...
+
 ## 명령어
 
 | 명령어 | 설명 |

@@ -1,7 +1,7 @@
 {
   "name": "harness-extension",
   "displayName": "Harness Extension",
-  "description": "VS Code chat participant for Harness app-server",
+  "description": "VS Code chat participant for Codex App Server",
   "version": "0.0.1",
   "publisher": "local",
   "repository": {
