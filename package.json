@@ -6,7 +6,7 @@
   "publisher": "local",
   "repository": {
     "type": "git",
-    "url": "https://github.com/HakjunMIN/harness-extension"
+    "url": "https://github.com/HakjunMIN/harness-chat-extension"
   },
   "engines": {
     "vscode": "^1.90.0"
