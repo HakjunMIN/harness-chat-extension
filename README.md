@@ -13,7 +13,7 @@ A VS Code chat participant that connects to a local [Codex app-server](https://d
 ## Requirements
 
 - VS Code 1.90+
-- A running [Codex app-server](https://developers.openai.com/codex/app-server) (default: `ws://127.0.0.1:60000`)
+- A running [Codex app-server](https://developers.openai.com/codex/app-server) (default: `ws://127.0.0.1:8765`)
 - GitHub Copilot extension installed and signed in
 
 ## Getting Started
@@ -50,7 +50,7 @@ Configure in VS Code settings (`harness.*`):
 
 | Setting | Default | Description |
 |---|---|---|
-| `harness.appServerUrl` | `ws://127.0.0.1:60000` | WebSocket URL of the Codex app-server |
+| `harness.appServerUrl` | `ws://127.0.0.1:8765` | WebSocket URL of the Codex app-server |
 | `harness.model` | `""` | Override the model (e.g. `o4-mini`) |
 | `harness.developerInstructions` | `""` | Custom system prompt / developer instructions |
 | `harness.planMode` | `false` | Enable plan mode by default |
