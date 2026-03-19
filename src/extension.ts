@@ -30,7 +30,14 @@ import type { RequestId } from "../protocol/RequestId";
 import type { ThreadItem } from "../protocol/v2/ThreadItem";
 import type { TurnPlanStep } from "../protocol/v2/TurnPlanStep";
 import { CodexClient } from "./codexClient";
-import { htmlToMarkdown, renderPlanSteps } from "./rendering";
+import {
+  countTextLines,
+  getCommandOutputDisplayMode,
+  htmlToMarkdown,
+  renderPlanSteps,
+  truncateOutputForChat,
+  type CommandOutputDisplayMode,
+} from "./rendering";
 
 // ===========================================================================
 // Constants
@@ -80,12 +87,22 @@ interface ActiveTurn {
   response: vscode.ChatResponseStream;
   /** Used to render command execution output inline with context. */
   activeItems: Map<string, ThreadItem>;
+  commandStates: Map<string, CommandRenderState>;
 }
 let activeTurn: ActiveTurn | null = null;
 let resolveActiveTurnCompletion: (() => void) | null = null;
 const bufferedTurnNotifications = new Map<string, ServerNotification[]>();
 const completedTurnIds = new Set<string>();
 const MAX_BUFFERED_NOTIFICATIONS_PER_TURN = 200;
+const MAX_STREAMED_COMMAND_OUTPUT_CHARS = 4000;
+
+interface CommandRenderState {
+  mode: CommandOutputDisplayMode;
+  outputLineCount: number;
+  streamedChars: number;
+  truncated: boolean;
+  sawDelta: boolean;
+}
 
 function abortActiveTurn(message: string) {
   if (!activeTurn) {
@@ -635,10 +652,29 @@ async function promptLegacyExecApproval(_params: ExecCommandApprovalParams): Pro
 function renderThreadItem(item: ThreadItem, stream: vscode.ChatResponseStream) {
   switch (item.type) {
     case "commandExecution": {
+      const state = activeTurn?.commandStates.get(item.id);
       const status = item.status === "completed" ? "✅" : item.status === "failed" ? "❌" : "⏳";
-      stream.markdown(`\n\n---\n**${status} Command:**\n\`\`\`shell\n${item.command}\n\`\`\`\n`);
-      if (item.aggregatedOutput) {
-        stream.markdown(`\n**Output**\n\`\`\`\n${item.aggregatedOutput}\n\`\`\`\n`);
+
+      if (item.status === "inProgress") {
+        const label = state?.mode === "summary" ? "🔎 Reading" : "⏳ Command";
+        stream.markdown(`\n\n---\n**${label}:**\n\`\`\`shell\n${item.command}\n\`\`\`\n`);
+        break;
+      }
+
+      stream.markdown(`\n${status} Command finished.`);
+      if (state?.mode === "summary") {
+        const lineCount = state.outputLineCount || countTextLines(item.aggregatedOutput ?? "");
+        stream.markdown(` Read ${lineCount} line${lineCount === 1 ? "" : "s"}.\n`);
+      } else if (!state?.sawDelta && item.aggregatedOutput) {
+        const preview = truncateOutputForChat(item.aggregatedOutput);
+        if (preview.text) {
+          stream.markdown(`\n\n**Output**\n\`\`\`\n${preview.text}\n\`\`\`\n`);
+        }
+        if (preview.truncated) {
+          stream.markdown(`\n_Output truncated in chat after ${preview.totalLines} lines._\n`);
+        }
+      } else if (state?.truncated) {
+        stream.markdown(`\n_Output truncated in chat to keep the latest messages visible._\n`);
       }
       if (item.exitCode !== null && item.exitCode !== undefined) {
         stream.markdown(`\nExit code: \`${item.exitCode}\``);
@@ -755,6 +791,15 @@ function handleNotification(
       if (params.turnId === turnId) {
         const item = params.item as ThreadItem;
         activeTurn?.activeItems.set(item.id ?? "", item);
+        if (item.type === "commandExecution") {
+          activeTurn?.commandStates.set(item.id, {
+            mode: getCommandOutputDisplayMode(item.command),
+            outputLineCount: 0,
+            streamedChars: 0,
+            truncated: false,
+            sawDelta: false,
+          });
+        }
         // Render structured items immediately (commands, file changes …).
         renderThreadItem(item, response);
       }
@@ -768,6 +813,9 @@ function handleNotification(
         activeTurn?.activeItems.delete(item.id ?? "");
         // Render the final state for non-streaming items.
         renderThreadItem(item, response);
+        if (item.type === "commandExecution") {
+          activeTurn?.commandStates.delete(item.id);
+        }
       }
       return;
     }
@@ -775,10 +823,37 @@ function handleNotification(
     // -- Command execution stdout/stderr delta --
     case "item/commandExecution/outputDelta": {
       if (params.turnId === turnId) {
-        // Stream output inline – keep it compact.
+        const itemId = (params.itemId as string) ?? "";
+        const state = activeTurn?.commandStates.get(itemId);
         const delta = (params.delta as string) ?? "";
         if (delta) {
-          response.markdown(htmlToMarkdown(delta));
+          if (state) {
+            state.outputLineCount += countTextLines(delta);
+            state.sawDelta = true;
+          }
+
+          if (!state || state.mode === "stream") {
+            if (state?.truncated) {
+              return;
+            }
+
+            const remainingChars = state
+              ? Math.max(0, MAX_STREAMED_COMMAND_OUTPUT_CHARS - state.streamedChars)
+              : MAX_STREAMED_COMMAND_OUTPUT_CHARS;
+            const chunk = remainingChars > 0 ? delta.slice(0, remainingChars) : "";
+
+            if (chunk) {
+              response.markdown(htmlToMarkdown(chunk));
+              if (state) {
+                state.streamedChars += chunk.length;
+              }
+            }
+
+            if (state && (chunk.length < delta.length || state.streamedChars >= MAX_STREAMED_COMMAND_OUTPUT_CHARS)) {
+              state.truncated = true;
+              response.markdown("\n\n_Output truncated in chat to keep the latest messages visible._\n\n");
+            }
+          }
         }
       }
       return;
@@ -1076,6 +1151,7 @@ export function activate(context: vscode.ExtensionContext) {
       threadId: thread.threadId,
       response,
       activeItems: new Map(),
+      commandStates: new Map(),
     };
 
     // Wait for turn/completed. Notifications are dispatched by the global

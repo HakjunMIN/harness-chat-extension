@@ -1,5 +1,7 @@
 import type { TurnPlanStep } from "../protocol/v2/TurnPlanStep";
 
+export type CommandOutputDisplayMode = "stream" | "summary";
+
 /**
  * Convert HTML-like tags commonly found in server output to Markdown equivalents.
  * VS Code's chat view does not render raw HTML, so tags like <details>, <summary>,
@@ -45,6 +47,51 @@ export function htmlToMarkdown(text: string): string {
   });
 
   return result;
+}
+
+export function countTextLines(text: string): number {
+  if (text.length === 0) {
+    return 0;
+  }
+
+  const normalized = text.replace(/\r\n/g, "\n");
+  const lineCount = normalized.split("\n").length;
+  return normalized.endsWith("\n") ? lineCount - 1 : lineCount;
+}
+
+export function getCommandOutputDisplayMode(command: string): CommandOutputDisplayMode {
+  const normalized = command.trim();
+
+  const readCommandPatterns = [
+    /(^|[|&;(]\s*)(?:env\s+)?(?:command\s+)?(?:cat|nl|sed|awk|head|tail|bat|grep|rg)\b/,
+    /(^|[|&;(]\s*)git\s+(?:show|diff|blame)\b/,
+  ];
+
+  return readCommandPatterns.some((pattern) => pattern.test(normalized)) ? "summary" : "stream";
+}
+
+export function truncateOutputForChat(
+  text: string,
+  maxLines = 40,
+  maxChars = 4000,
+): { text: string; truncated: boolean; totalLines: number } {
+  const normalized = text.replace(/\r\n/g, "\n");
+  const lines = normalized.split("\n");
+  const visibleLines = normalized.endsWith("\n") ? lines.slice(0, -1) : lines;
+  const limitedByLines = visibleLines.slice(0, maxLines);
+  let truncated = visibleLines.length > maxLines;
+  let truncatedText = limitedByLines.join("\n");
+
+  if (truncatedText.length > maxChars) {
+    truncatedText = truncatedText.slice(0, maxChars);
+    truncated = true;
+  }
+
+  return {
+    text: truncatedText,
+    truncated,
+    totalLines: visibleLines.length,
+  };
 }
 
 export function renderPlanSteps(steps: TurnPlanStep[], explanation: string | null): string {
