@@ -73,7 +73,7 @@
       },
       {
         "command": "harness.declineExec",
-        "title": "Harness: Cancel Command Execution"
+        "title": "Harness: Decline Command Execution"
       },
       {
         "command": "harness.approveFileChange",
@@ -85,7 +85,7 @@
       },
       {
         "command": "harness.declineFileChange",
-        "title": "Harness: Cancel File Change"
+        "title": "Harness: Decline File Change"
       }
     ],
     "configuration": {
@@ -104,7 +104,7 @@
         "harness.developerInstructions": {
           "type": "string",
           "default": "",
-          "description": "Additional developer instructions appended to turns"
+          "description": "Additional developer instructions applied when a thread starts or resumes"
         },
         "harness.planMode": {
           "type": "boolean",
@@ -114,7 +114,7 @@
         "harness.agentMode": {
           "type": "boolean",
           "default": false,
-          "description": "Auto-approve command execution (approvalPolicy = never)"
+          "description": "Auto-approve command and file changes, using full-access sandboxing"
         }
       }
     }
@@ -122,7 +122,8 @@
   "scripts": {
     "compile": "tsc -p .",
     "watch": "tsc -watch -p .",
-    "vscode:prepublish": "npm run compile"
+    "vscode:prepublish": "npm run compile",
+    "test": "npm run compile && node --test dist/test/*.test.js"
   },
   "devDependencies": {
     "@types/node": "^20.11.0",

@@ -24,6 +24,7 @@ export interface CodexClientEvents {
   error: (err: Error) => void;
   close: () => void;
   connected: () => void;
+  reconnected: () => void;
 }
 
 // ---------------------------------------------------------------------------
@@ -46,7 +47,27 @@ export class CodexClient extends EventEmitter {
   private connectWaiters: { resolve: () => void; reject: (e: unknown) => void }[] = [];
 
   /** Default per-request timeout (ms). 0 = no timeout. */
-  requestTimeoutMs = 30_000;
+  requestTimeoutMs = 120_000;
+
+  /** Ping interval handle for keepalive. */
+  private pingInterval: ReturnType<typeof setInterval> | null = null;
+
+  /** Ping interval in ms. */
+  private readonly PING_INTERVAL_MS = 30_000;
+
+  /** Maximum retries when the websocket ingress queue is temporarily full. */
+  private readonly MAX_OVERLOAD_RETRIES = 5;
+
+  /** Whether automatic reconnection is enabled. */
+  autoReconnect = true;
+
+  /** Current reconnect backoff delay (ms). */
+  private reconnectDelay = 1_000;
+  private readonly MAX_RECONNECT_DELAY = 30_000;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+
+  /** Whether the client was intentionally disconnected. */
+  private intentionalClose = false;
 
   constructor(url: string) {
     super();
@@ -70,6 +91,11 @@ export class CodexClient extends EventEmitter {
       this.url = url;
       // Close the existing connection so the next connect() opens to the new URL.
       this.initialized = false;
+      this.stopPing();
+      if (this.reconnectTimer) {
+        clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = null;
+      }
       if (this.ws) {
         this.ws.removeAllListeners();
         this.ws.terminate();
@@ -96,6 +122,7 @@ export class CodexClient extends EventEmitter {
     }
 
     this.connecting = true;
+    this.intentionalClose = false;
 
     try {
       await new Promise<void>((resolve, reject) => {
@@ -103,6 +130,8 @@ export class CodexClient extends EventEmitter {
         this.ws = ws;
 
         ws.on("open", () => {
+          this.reconnectDelay = 1_000; // reset backoff on successful connect
+          this.startPing();
           this.emit("connected");
           resolve();
         });
@@ -113,9 +142,11 @@ export class CodexClient extends EventEmitter {
         });
 
         ws.on("close", () => {
+          this.stopPing();
           this.initialized = false;
           this.rejectAllPending("WebSocket closed");
           this.emit("close");
+          this.scheduleReconnect();
         });
 
         ws.on("message", (data: WebSocket.RawData) => this.handleMessage(data));
@@ -129,6 +160,7 @@ export class CodexClient extends EventEmitter {
       for (const w of this.connectWaiters) {
         w.reject(err);
       }
+      this.scheduleReconnect();
       throw err;
     } finally {
       this.connectWaiters = [];
@@ -137,12 +169,64 @@ export class CodexClient extends EventEmitter {
   }
 
   disconnect() {
+    this.intentionalClose = true;
+    this.stopPing();
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
     if (this.ws) {
+      this.ws.removeAllListeners();
       this.ws.close();
       this.ws = null;
     }
     this.initialized = false;
     this.rejectAllPending("Client disconnected");
+  }
+
+  // -----------------------------------------------------------------------
+  // Ping / Pong keepalive
+  // -----------------------------------------------------------------------
+
+  private startPing() {
+    this.stopPing();
+    this.pingInterval = setInterval(() => {
+      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+        // Best-effort keepalive only. The app-server websocket transport is
+        // experimental, so do not force-close the connection if the peer does
+        // not answer protocol-level pings promptly.
+        this.ws.ping();
+      }
+    }, this.PING_INTERVAL_MS);
+  }
+
+  private stopPing() {
+    if (this.pingInterval) {
+      clearInterval(this.pingInterval);
+      this.pingInterval = null;
+    }
+  }
+
+  // -----------------------------------------------------------------------
+  // Automatic reconnection
+  // -----------------------------------------------------------------------
+
+  private scheduleReconnect() {
+    if (!this.autoReconnect || this.intentionalClose || this.reconnectTimer) {
+      return;
+    }
+    const delay = this.reconnectDelay;
+    this.reconnectDelay = Math.min(this.reconnectDelay * 2, this.MAX_RECONNECT_DELAY);
+
+    this.reconnectTimer = setTimeout(async () => {
+      this.reconnectTimer = null;
+      try {
+        await this.connect();
+        this.emit("reconnected");
+      } catch {
+        // connect() failure already schedules the next attempt.
+      }
+    }, delay);
   }
 
   // -----------------------------------------------------------------------
@@ -165,9 +249,27 @@ export class CodexClient extends EventEmitter {
   // -----------------------------------------------------------------------
 
   async sendRequest(method: ClientRequest["method"] | string, params?: unknown): Promise<unknown> {
+    let attempt = 0;
+
+    for (;;) {
+      try {
+        return await this.sendRequestOnce(method, params);
+      } catch (err) {
+        if (!this.isRetryableOverloadError(err) || attempt >= this.MAX_OVERLOAD_RETRIES) {
+          throw err;
+        }
+
+        const baseDelay = Math.min(250 * 2 ** attempt, 4_000);
+        const jitter = Math.floor(Math.random() * 250);
+        attempt += 1;
+        await new Promise((resolve) => setTimeout(resolve, baseDelay + jitter));
+      }
+    }
+  }
+
+  private async sendRequestOnce(method: ClientRequest["method"] | string, params?: unknown): Promise<unknown> {
     const id = this.nextId++;
     const payload: JsonRpcRequest = { id, method, params };
-    this.send(payload);
 
     return new Promise((resolve, reject) => {
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -181,6 +283,16 @@ export class CodexClient extends EventEmitter {
         }, this.requestTimeoutMs);
       }
       this.pending.set(id, { resolve, reject, timer });
+
+      try {
+        this.send(payload);
+      } catch (err) {
+        if (timer) {
+          clearTimeout(timer);
+        }
+        this.pending.delete(id);
+        reject(err);
+      }
     });
   }
 
@@ -265,5 +377,14 @@ export class CodexClient extends EventEmitter {
       entry.reject(new Error(reason));
     }
     this.pending.clear();
+  }
+
+  private isRetryableOverloadError(err: unknown): boolean {
+    if (!err || typeof err !== "object") {
+      return false;
+    }
+
+    const record = err as { code?: unknown; message?: unknown };
+    return record.code === -32001 || record.message === "Server overloaded; retry later.";
   }
 }

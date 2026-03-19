@@ -1,5 +1,7 @@
 import * as vscode from "vscode";
 import type { InitializeParams } from "../protocol/InitializeParams";
+import type { ThreadResumeParams } from "../protocol/v2/ThreadResumeParams";
+import type { ThreadResumeResponse } from "../protocol/v2/ThreadResumeResponse";
 import type { ThreadStartParams } from "../protocol/v2/ThreadStartParams";
 import type { ThreadStartResponse } from "../protocol/v2/ThreadStartResponse";
 import type { TurnStartParams } from "../protocol/v2/TurnStartParams";
@@ -28,6 +30,7 @@ import type { RequestId } from "../protocol/RequestId";
 import type { ThreadItem } from "../protocol/v2/ThreadItem";
 import type { TurnPlanStep } from "../protocol/v2/TurnPlanStep";
 import { CodexClient } from "./codexClient";
+import { htmlToMarkdown, renderPlanSteps } from "./rendering";
 
 // ===========================================================================
 // Constants
@@ -56,6 +59,7 @@ interface SessionState {
   model: string | null;
   modelProvider: string | null;
   cwd: string | null;
+  needsResume: boolean;
 }
 
 const session: SessionState = {
@@ -63,6 +67,7 @@ const session: SessionState = {
   model: null,
   modelProvider: null,
   cwd: null,
+  needsResume: false,
 };
 
 // ===========================================================================
@@ -77,6 +82,64 @@ interface ActiveTurn {
   activeItems: Map<string, ThreadItem>;
 }
 let activeTurn: ActiveTurn | null = null;
+let resolveActiveTurnCompletion: (() => void) | null = null;
+const bufferedTurnNotifications = new Map<string, ServerNotification[]>();
+const completedTurnIds = new Set<string>();
+const MAX_BUFFERED_NOTIFICATIONS_PER_TURN = 200;
+
+function abortActiveTurn(message: string) {
+  if (!activeTurn) {
+    return;
+  }
+
+  clearPendingApprovals();
+  activeTurn.response.markdown(`\n\n⚠️ **Turn interrupted:** ${message}\n`);
+  resolveActiveTurnCompletion?.();
+}
+
+function getNotificationTurnId(note: ServerNotification): string | null {
+  const params = note.params as Record<string, unknown> | undefined;
+  if (!params) {
+    return null;
+  }
+
+  if (typeof params.turnId === "string") {
+    return params.turnId;
+  }
+
+  const turn = params.turn as { id?: unknown } | undefined;
+  return typeof turn?.id === "string" ? turn.id : null;
+}
+
+function bufferTurnNotification(turnId: string, note: ServerNotification) {
+  const buffered = bufferedTurnNotifications.get(turnId) ?? [];
+  buffered.push(note);
+  if (buffered.length > MAX_BUFFERED_NOTIFICATIONS_PER_TURN) {
+    buffered.shift();
+  }
+  bufferedTurnNotifications.set(turnId, buffered);
+
+  if (note.method === "turn/completed") {
+    log(`Buffered early turn completion for ${turnId}.`);
+  }
+}
+
+function flushBufferedTurnNotifications(
+  turnId: string,
+  response: vscode.ChatResponseStream,
+  statusBar: vscode.StatusBarItem,
+) {
+  const buffered = bufferedTurnNotifications.get(turnId);
+  if (!buffered || buffered.length === 0) {
+    return;
+  }
+
+  bufferedTurnNotifications.delete(turnId);
+  log(`Flushing ${buffered.length} buffered notification(s) for turn ${turnId}.`);
+  for (const note of buffered) {
+    handleNotification(note, response, turnId, statusBar);
+  }
+}
 
 // ===========================================================================
 // Pending approval resolvers – keyed by unique approval key.
@@ -139,13 +202,38 @@ async function ensureInitialized(client: CodexClient) {
 }
 
 async function ensureThread(client: CodexClient): Promise<{ threadId: string; model: string | null }> {
-  if (session.threadId) {
+  if (session.threadId && !session.needsResume) {
     return { threadId: session.threadId, model: session.model };
   }
 
   const cfg = getConfig();
   const cwd = getCwd();
   session.cwd = cwd;
+
+  if (session.threadId && session.needsResume) {
+    const params: ThreadResumeParams = {
+      threadId: session.threadId,
+      model: cfg.model || undefined,
+      modelProvider: undefined,
+      cwd: cwd ?? undefined,
+      approvalPolicy: undefined,
+      sandbox: "workspace-write",
+      config: undefined,
+      baseInstructions: undefined,
+      developerInstructions: cfg.developerInstructions || undefined,
+      personality: undefined,
+      persistExtendedHistory: true,
+    };
+
+    const resp = (await client.sendRequest("thread/resume", params)) as ThreadResumeResponse;
+    session.threadId = resp.thread.id;
+    session.model = resp.model ?? session.model;
+    session.modelProvider = resp.modelProvider ?? session.modelProvider;
+    session.cwd = resp.cwd ?? cwd;
+    session.needsResume = false;
+    log(`Thread resumed: ${resp.thread.id} (model=${resp.model})`);
+    return { threadId: resp.thread.id, model: resp.model ?? session.model };
+  }
 
   const params: ThreadStartParams = {
     model: cfg.model || undefined,
@@ -167,6 +255,7 @@ async function ensureThread(client: CodexClient): Promise<{ threadId: string; mo
   session.threadId = resp.thread.id;
   session.model = resp.model ?? null;
   session.modelProvider = resp.modelProvider ?? null;
+  session.needsResume = false;
   log(`Thread started: ${resp.thread.id} (model=${resp.model})`);
   return { threadId: resp.thread.id, model: resp.model ?? null };
 }
@@ -310,7 +399,7 @@ async function promptCommandApproval(params: CommandExecutionRequestApprovalPara
     stream.button({
       command: "harness.declineExec",
       arguments: [approvalKey],
-      title: "❌ Cancel",
+      title: "❌ Decline",
     });
 
     return new Promise<CommandExecutionApprovalDecision>((resolve) => {
@@ -376,7 +465,7 @@ async function promptFileChangeApproval(_params: FileChangeRequestApprovalParams
     stream.button({
       command: "harness.declineFileChange",
       arguments: [approvalKey],
-      title: "❌ Cancel",
+      title: "❌ Decline",
     });
 
     return new Promise<FileChangeApprovalDecision>((resolve) => {
@@ -540,99 +629,8 @@ async function promptLegacyExecApproval(_params: ExecCommandApprovalParams): Pro
 }
 
 // ===========================================================================
-// HTML-to-Markdown conversion
-// ===========================================================================
-
-/**
- * Convert HTML-like tags commonly found in server output to Markdown equivalents.
- * VS Code's chat view does not render raw HTML, so tags like <details>, <summary>,
- * <b>, <pre>, etc. would appear as literal text. This function converts them into
- * their Markdown counterparts.
- */
-function htmlToMarkdown(text: string): string {
-  let result = text;
-
-  // <details><summary>Title</summary>Content</details>
-  // → bold title header + content block
-  result = result.replace(
-    /<details>\s*<summary>(.*?)<\/summary>([\s\S]*?)<\/details>/gi,
-    (_match, summary, content) => {
-      const trimmedContent = (content as string).trim();
-      return `\n**${(summary as string).trim()}**\n${trimmedContent}\n`;
-    },
-  );
-
-  // Standalone <summary>...</summary> (not inside <details>)
-  result = result.replace(/<summary>(.*?)<\/summary>/gi, '**$1**');
-
-  // Unmatched <details> / </details>
-  result = result.replace(/<\/?details>/gi, '');
-
-  // <b> / <strong>
-  result = result.replace(/<(?:b|strong)>(.*?)<\/(?:b|strong)>/gi, '**$1**');
-
-  // <i> / <em>
-  result = result.replace(/<(?:i|em)>(.*?)<\/(?:i|em)>/gi, '*$1*');
-
-  // <code>
-  result = result.replace(/<code>(.*?)<\/code>/gi, '`$1`');
-
-  // <pre>..content..</pre>
-  result = result.replace(/<pre>([\s\S]*?)<\/pre>/gi, '\n```\n$1\n```\n');
-
-  // <br> / <br/>
-  result = result.replace(/<br\s*\/?>/gi, '\n');
-
-  // <p>..content..</p>
-  result = result.replace(/<p>([\s\S]*?)<\/p>/gi, '\n$1\n');
-
-  // <a href="url">text</a>
-  result = result.replace(/<a\s+href="([^"]*)"[^>]*>(.*?)<\/a>/gi, '[$2]($1)');
-
-  // <ul>/<ol> wrappers
-  result = result.replace(/<\/?[ou]l>/gi, '');
-
-  // <li>
-  result = result.replace(/<li>(.*?)<\/li>/gi, '- $1');
-
-  // <h1>–<h6>
-  result = result.replace(/<h1>(.*?)<\/h1>/gi, '# $1');
-  result = result.replace(/<h2>(.*?)<\/h2>/gi, '## $1');
-  result = result.replace(/<h3>(.*?)<\/h3>/gi, '### $1');
-  result = result.replace(/<h4>(.*?)<\/h4>/gi, '#### $1');
-  result = result.replace(/<h5>(.*?)<\/h5>/gi, '##### $1');
-  result = result.replace(/<h6>(.*?)<\/h6>/gi, '###### $1');
-
-  // <hr> / <hr/>
-  result = result.replace(/<hr\s*\/?>/gi, '\n---\n');
-
-  // <blockquote>
-  result = result.replace(/<blockquote>([\s\S]*?)<\/blockquote>/gi, (_m, c) => {
-    return (c as string)
-      .trim()
-      .split('\n')
-      .map((line: string) => `> ${line}`)
-      .join('\n');
-  });
-
-  return result;
-}
-
-// ===========================================================================
 // Notification rendering
 // ===========================================================================
-function renderPlanSteps(steps: TurnPlanStep[], explanation: string | null): string {
-  const lines: string[] = [];
-  if (explanation) {
-    lines.push(`**Plan:** ${explanation}\n`);
-  }
-  for (const step of steps) {
-    const icon =
-      step.status === "completed" ? "✅" : step.status === "inProgress" ? "🔄" : "⬜";
-    lines.push(`${icon} ${step.step}`);
-  }
-  return lines.join("\n");
-}
 
 function renderThreadItem(item: ThreadItem, stream: vscode.ChatResponseStream) {
   switch (item.type) {
@@ -906,9 +904,26 @@ export function activate(context: vscode.ExtensionContext) {
   });
 
   // -----------------------------------------------------------------------
-  // Global notification handler (for non-turn events)
+  // Global notification handler
   // -----------------------------------------------------------------------
   client.on("notification", (note: ServerNotification) => {
+    const turnId = getNotificationTurnId(note);
+
+    if (turnId && note.method === "turn/completed") {
+      completedTurnIds.add(turnId);
+    }
+
+    if (turnId) {
+      if (activeTurn && turnId === activeTurn.turnId) {
+        handleNotification(note, activeTurn.response, activeTurn.turnId, statusBar);
+        if (note.method === "turn/completed") {
+          resolveActiveTurnCompletion?.();
+        }
+      } else {
+        bufferTurnNotification(turnId, note);
+      }
+    }
+
     if (note.method === "configWarning") {
       log(`Config warning: ${JSON.stringify(note.params)}`);
     } else if (note.method === "account/updated") {
@@ -922,12 +937,28 @@ export function activate(context: vscode.ExtensionContext) {
 
   client.on("close", () => {
     log("WebSocket closed");
-      statusBar.text = "$(robot) Harness (disconnected)";
+    session.needsResume = session.threadId !== null;
+    abortActiveTurn("the app-server websocket closed before this turn finished. The next message will resume the thread on a new connection.");
+    statusBar.text = "$(warning) Harness (reconnecting…)";
   });
 
   client.on("connected", () => {
     log("WebSocket connected");
     statusBar.text = "$(robot) Harness";
+  });
+
+  client.on("reconnected", async () => {
+    log("WebSocket reconnected – re-initializing");
+    session.needsResume = session.threadId !== null;
+    statusBar.text = "$(sync~spin) Harness: reconnecting…";
+    try {
+      await ensureInitialized(client);
+      statusBar.text = "$(robot) Harness";
+      log("Re-initialized after reconnect");
+    } catch (err) {
+      log(`Re-initialize after reconnect failed: ${(err as Error).message}`);
+      statusBar.text = "$(error) Harness (error)";
+    }
   });
 
   // -----------------------------------------------------------------------
@@ -955,6 +986,7 @@ export function activate(context: vscode.ExtensionContext) {
       session.threadId = null;
       session.model = null;
       session.modelProvider = null;
+      session.needsResume = false;
       response.markdown("Session reset. A new thread will be created on the next message.");
       return;
     }
@@ -1046,23 +1078,20 @@ export function activate(context: vscode.ExtensionContext) {
       activeItems: new Map(),
     };
 
-    // Subscribe to notifications for this turn.
-    const noteHandler = (note: ServerNotification) =>
-      handleNotification(note, response, turnId, statusBar);
-    client.on("notification", noteHandler);
-
-    // Wait for turn/completed.
+    // Wait for turn/completed. Notifications are dispatched by the global
+    // notification handler so we can safely handle messages that arrived
+    // before this turn became active.
     const completion = new Promise<void>((resolve) => {
-      const onComplete = (note: ServerNotification) => {
-        if (
-          note.method === "turn/completed" &&
-          (note.params as { turn?: { id?: string } }).turn?.id === turnId
-        ) {
-          client.off("notification", onComplete);
-          resolve();
-        }
+      const finish = () => {
+        resolveActiveTurnCompletion = null;
+        resolve();
       };
-      client.on("notification", onComplete);
+
+      resolveActiveTurnCompletion = finish;
+      flushBufferedTurnNotifications(turnId, response, statusBar);
+      if (completedTurnIds.has(turnId)) {
+        finish();
+      }
     });
 
     // Handle cancellation.
@@ -1076,9 +1105,11 @@ export function activate(context: vscode.ExtensionContext) {
     try {
       await completion;
     } finally {
-      client.off("notification", noteHandler);
+      resolveActiveTurnCompletion = null;
       onCancel.dispose();
       activeTurn = null;
+      bufferedTurnNotifications.delete(turnId);
+      completedTurnIds.delete(turnId);
       // Cancel any pending approval requests from this turn.
       clearPendingApprovals();
       statusBar.text = "$(robot) Harness";
@@ -1111,7 +1142,7 @@ export function activate(context: vscode.ExtensionContext) {
     "harness.declineExec",
     (approvalKey: string) => {
       const resolver = pendingApprovalResolvers.get(approvalKey);
-      if (resolver) resolver("cancel");
+      if (resolver) resolver("decline");
     },
   );
 
@@ -1135,7 +1166,7 @@ export function activate(context: vscode.ExtensionContext) {
     "harness.declineFileChange",
     (approvalKey: string) => {
       const resolver = pendingApprovalResolvers.get(approvalKey);
-      if (resolver) resolver("cancel");
+      if (resolver) resolver("decline");
     },
   );
 
@@ -1156,6 +1187,7 @@ export function activate(context: vscode.ExtensionContext) {
         session.threadId = null;
         session.model = null;
         session.modelProvider = null;
+        session.needsResume = false;
         void vscode.window.showInformationMessage("Harness session reset.");
         break;
       case "$(info) Show Status": {
@@ -1169,6 +1201,8 @@ export function activate(context: vscode.ExtensionContext) {
         output.show();
         break;
       case "$(plug) Reconnect":
+        abortActiveTurn("reconnect was requested from the Harness menu. Send the next message to continue on the reconnected session.");
+        session.needsResume = session.threadId !== null;
         client.disconnect();
         try {
           await ensureInitialized(client);
@@ -1186,11 +1220,13 @@ export function activate(context: vscode.ExtensionContext) {
   const configWatcher = vscode.workspace.onDidChangeConfiguration((e) => {
     if (e.affectsConfiguration("harness.appServerUrl")) {
       const newUrl = vscode.workspace.getConfiguration("harness").get<string>("appServerUrl", DEFAULT_WS_URL);
+      abortActiveTurn("the app-server URL changed during the turn. The current turn was stopped and the next message will start a new session.");
       client.setUrl(newUrl); // closes old socket immediately
       // Also reset the thread so the next message starts fresh.
       session.threadId = null;
       session.model = null;
       session.modelProvider = null;
+      session.needsResume = false;
       statusBar.text = "$(robot) Harness";
       log(`appServerUrl changed to ${newUrl} – session reset`);
       void vscode.window.showInformationMessage(`Harness: app-server URL updated to ${newUrl}. Session reset.`);
